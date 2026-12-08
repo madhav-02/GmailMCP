@@ -1,0 +1,12 @@
+# Secrets: never commit these
+# credentials.json = OAuth client file you download from Google Cloud
+# token.json       = your saved Gmail login, created on first run
+credentials.json
+token.json
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
