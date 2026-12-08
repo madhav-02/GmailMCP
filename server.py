@@ -1,5 +1,5 @@
 """
-Gmail MCP server (step 4: read tools).
+Gmail MCP server (steps 4-5: read tools + write tools).
 
 An MCP server is a program that offers "tools" to an AI app. This one offers
 Gmail tools. It talks over stdio (standard input/output): the chat client
@@ -14,6 +14,7 @@ To check it starts, run:  python server.py   (it then waits silently; Ctrl+C to 
 
 import base64
 import html
+from email.message import EmailMessage
 import re
 import sys
 
@@ -26,7 +27,10 @@ from gmail_auth import NotLoggedInError, get_gmail_service
 
 mcp = MCPServer(
     name="gmail",
-    instructions="Tools for searching and reading the user's Gmail.",
+    instructions=(
+        "Tools for searching, reading, drafting, sending and labelling the user's Gmail. "
+        "Prefer create_draft unless the user clearly asks to send."
+    ),
 )
 
 # Long emails would eat up Claude's context, so we cut bodies at this length.
@@ -188,6 +192,102 @@ def get_thread(thread_id: str) -> str:
             f"{_truncate(_body_text(msg['payload']), per_message_limit)}"
         )
     return "\n\n".join(parts)
+
+
+# ---------- Write tools (step 5) ----------
+
+def _build_raw_email(to: str, subject: str, body: str, cc: str = "",
+                     reply_to_message_id: str = "") -> tuple[str, str | None]:
+    """Build an email and encode it the way Gmail wants (base64url).
+    Returns (raw, thread_id). If replying, we copy the original's headers so
+    Gmail puts the reply in the same conversation."""
+    msg = EmailMessage()
+    msg["To"] = to
+    if cc:
+        msg["Cc"] = cc
+    thread_id = None
+
+    if reply_to_message_id:
+        original = run(gmail().users().messages().get(
+            userId="me", id=reply_to_message_id, format="metadata",
+            metadataHeaders=["Subject", "Message-ID", "References"],
+        ))
+        thread_id = original["threadId"]
+        orig_id = _header(original, "Message-ID")
+        if orig_id:
+            msg["In-Reply-To"] = orig_id
+            msg["References"] = (_header(original, "References") + " " + orig_id).strip()
+        if not subject:
+            orig_subject = _header(original, "Subject")
+            subject = orig_subject if orig_subject.lower().startswith("re:") else f"Re: {orig_subject}"
+
+    msg["Subject"] = subject
+    msg.set_content(body)
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    return raw, thread_id
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+def create_draft(to: str, subject: str, body: str, cc: str = "",
+                 reply_to_message_id: str = "") -> str:
+    """Save an email as a draft in Gmail (it is NOT sent). The user can review
+    and send it from Gmail. `to` and `cc` are comma-separated addresses.
+    To draft a reply, pass the original email's id as reply_to_message_id
+    (subject may then be left empty to reuse 'Re: <original subject>')."""
+    raw, thread_id = _build_raw_email(to, subject, body, cc, reply_to_message_id)
+    message = {"raw": raw}
+    if thread_id:
+        message["threadId"] = thread_id
+    draft = run(gmail().users().drafts().create(userId="me", body={"message": message}))
+    return f"Draft saved (draft id: {draft['id']}). It has not been sent."
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+def send_email(to: str, subject: str, body: str, cc: str = "",
+               reply_to_message_id: str = "") -> str:
+    """Send an email immediately from the user's Gmail. This cannot be undone.
+    Only use when the user has clearly asked to send. `to` and `cc` are
+    comma-separated addresses. To reply in an existing conversation, pass the
+    original email's id as reply_to_message_id."""
+    raw, thread_id = _build_raw_email(to, subject, body, cc, reply_to_message_id)
+    message = {"raw": raw}
+    if thread_id:
+        message["threadId"] = thread_id
+    sent = run(gmail().users().messages().send(userId="me", body=message))
+    return f"Email sent to {to} (message id: {sent['id']})."
+
+
+# Gmail's built-in labels. Users type them in many ways, so we normalise.
+SYSTEM_LABELS = {"INBOX", "STARRED", "IMPORTANT", "UNREAD", "SPAM", "TRASH",
+                 "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS",
+                 "CATEGORY_UPDATES", "CATEGORY_FORUMS"}
+
+
+def _label_id(name: str, create_if_missing: bool) -> str:
+    """Turn a label name like 'Receipts' into Gmail's internal label id."""
+    if name.upper() in SYSTEM_LABELS:
+        return name.upper()
+    labels = run(gmail().users().labels().list(userId="me")).get("labels", [])
+    for label in labels:
+        if label["name"].lower() == name.lower():
+            return label["id"]
+    if not create_if_missing:
+        raise ToolError(f"No label named {name!r}.")
+    new = run(gmail().users().labels().create(userId="me", body={"name": name}))
+    return new["id"]
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+def add_label(message_id: str, label: str, remove: bool = False) -> str:
+    """Add a label to an email (creates the label if it doesn't exist yet).
+    Built-in labels work too: STARRED, IMPORTANT, UNREAD, INBOX.
+    Set remove=true to take a label off instead. Examples: mark as read =
+    remove UNREAD; archive = remove INBOX."""
+    label_id = _label_id(label, create_if_missing=not remove)
+    change = {"removeLabelIds": [label_id]} if remove else {"addLabelIds": [label_id]}
+    run(gmail().users().messages().modify(userId="me", id=message_id, body=change))
+    verb = "Removed" if remove else "Added"
+    return f"{verb} label {label!r} {'from' if remove else 'on'} message {message_id}."
 
 
 if __name__ == "__main__":

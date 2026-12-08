@@ -1,5 +1,5 @@
 """
-Terminal chat with Gemini + your Gmail MCP server (step 6).
+Terminal chat with Gemini + your Gmail MCP server (steps 6-7).
 
 How it works, in one picture:
 
@@ -40,12 +40,41 @@ SYSTEM_PROMPT = """You are a helpful email assistant in a terminal. You can use
 Gmail tools to search, read, summarize, draft, label and send the user's email.
 - Search first to find message/thread ids, then read what you need.
 - Prefer create_draft. Only use send_email when the user clearly asks to send.
-- Before sending, show the user the recipient, subject and body you plan to use.
+- When the user asks to send, just call send_email: this app shows the email
+  and asks the user y/n itself. If they decline, don't retry unless asked.
 - Keep answers short and plain text (no markdown tables); this is a terminal."""
 
-# Tools the chat client refuses to run for now. send_email gets a proper
-# y/n confirmation in step 7; until then it's simply blocked.
-BLOCKED_TOOLS = {"send_email"}
+
+def needs_confirmation(tool) -> bool:
+    """A tool needs your y/n if the MCP server marked it destructiveHint=True
+    (can't be undone). In our server that's send_email. Reading the server's
+    annotation means a new dangerous tool is protected automatically."""
+    return bool(tool.annotations and tool.annotations.destructive_hint)
+
+
+async def ask_user_to_confirm(name: str, args: dict) -> bool:
+    """Show exactly what the tool will do and wait for y/n in the terminal."""
+    print(f"\n  ⚠️  Gemini wants to run {name}, which can't be undone:")
+    if name == "send_email":
+        print(f"     To:      {args.get('to', '')}")
+        if args.get("cc"):
+            print(f"     Cc:      {args['cc']}")
+        print(f"     Subject: {args.get('subject', '') or '(Re: original subject)'}")
+        if args.get("reply_to_message_id"):
+            print(f"     Reply to message: {args['reply_to_message_id']}")
+        print("     Body:")
+        for line in str(args.get("body", "")).splitlines() or [""]:
+            print(f"       | {line}")
+    else:
+        for key, value in args.items():
+            print(f"     {key}: {value!r}")
+
+    while True:
+        choice = (await asyncio.to_thread(input, "  Allow? [y/n]: ")).strip().lower()
+        if choice in {"y", "yes"}:
+            return True
+        if choice in {"n", "no", ""}:
+            return False
 
 
 def mcp_tool_to_gemini(tool) -> types.FunctionDeclaration:
@@ -58,10 +87,16 @@ def mcp_tool_to_gemini(tool) -> types.FunctionDeclaration:
     )
 
 
-async def run_tool(session: ClientSession, name: str, args: dict) -> dict:
+async def run_tool(session: ClientSession, tools_by_name: dict, name: str, args: dict) -> dict:
     """Run one tool on the MCP server and package the result for Gemini."""
-    if name in BLOCKED_TOOLS:
-        return {"error": f"{name} is disabled in this client for now. Offer to create a draft instead."}
+    tool = tools_by_name.get(name)
+    if tool is None:
+        return {"error": f"Unknown tool {name!r}."}
+
+    if needs_confirmation(tool) and not await ask_user_to_confirm(name, args):
+        print("  [cancelled, nothing was sent]")
+        return {"error": "The user declined. The action was NOT performed. "
+                         "Ask what they'd like to change, or offer a draft instead."}
 
     print(f"  [tool] {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
     result = await session.call_tool(name, args)
@@ -88,7 +123,7 @@ async def send(chat, message):
     return await chat.send_message(message)  # last try; errors go to the caller
 
 
-async def answer(chat, session: ClientSession, user_text: str) -> str:
+async def answer(chat, session: ClientSession, tools_by_name: dict, user_text: str) -> str:
     """Send one user message and keep running tools until Gemini replies in text."""
     response = await send(chat, user_text)
 
@@ -100,7 +135,7 @@ async def answer(chat, session: ClientSession, user_text: str) -> str:
         # Gemini may ask for several tools at once: run them all, reply with all results.
         replies = []
         for call in calls:
-            output = await run_tool(session, call.name, dict(call.args or {}))
+            output = await run_tool(session, tools_by_name, call.name, dict(call.args or {}))
             replies.append(types.Part.from_function_response(name=call.name, response=output, id=call.id))
         response = await send(chat, replies)
 
@@ -118,6 +153,7 @@ async def main():
         async with ClientSession(read, write) as session:
             await session.initialize()
             mcp_tools = (await session.list_tools()).tools
+            tools_by_name = {t.name: t for t in mcp_tools}
 
             chat = gemini.aio.chats.create(
                 model=MODEL,
@@ -130,6 +166,8 @@ async def main():
             )
 
             print(f"Gmail chat ready ({MODEL}). Tools: {', '.join(t.name for t in mcp_tools)}")
+            guarded = [t.name for t in mcp_tools if needs_confirmation(t)]
+            print(f"Will ask y/n before: {', '.join(guarded) or 'nothing'}")
             print("Type a question, or 'quit' to exit.\n")
 
             while True:
@@ -143,13 +181,13 @@ async def main():
                     continue
 
                 try:
-                    reply = await answer(chat, session, user_text)
+                    reply = await answer(chat, session, tools_by_name, user_text)
                 except errors.APIError as e:
                     if e.code == 429:
                         reply = "(Gemini free-tier limit reached. Wait a minute and try again.)"
                     elif e.code in RETRY_CODES:
                         reply = (f"(Gemini model {MODEL} is overloaded right now. Try again later, "
-                                 "or set GEMINI_MODEL=gemini-2.5-flash in .env and restart.)")
+                                 "or set GEMINI_MODEL=gemini-3.5-flash-lite in .env and restart.)")
                     else:
                         reply = f"(Gemini error {e.code}: {e.message})"
                 print(f"\ngemini> {reply}\n")
