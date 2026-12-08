@@ -1,8 +1,9 @@
 # MCP: the official Model Context Protocol SDK (used by both server and client)
 mcp>=2.3,<3
 
-# Anthropic: talks to Claude from the terminal chat client
-anthropic>=2.18,<3
+# Gemini: the AI model the terminal chat client talks to (needs Python 3.11+)
+google-genai>=3.8,<4
+python-dotenv>=1.0,<2
 
 # Google: Gmail API + OAuth login (used by the server)
 google-api-python-client>=2.200,<3
